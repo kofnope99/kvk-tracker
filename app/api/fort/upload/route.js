@@ -19,7 +19,12 @@ export async function POST(req) {
   if (!file) return Response.json({ ok: false, error: "Missing file" }, { status: 400 });
 
   const bytes = await file.arrayBuffer();
-  const workbook = XLSX.read(bytes, { type: "array" });
+  // CSV exports (e.g. rally_data.csv) are decoded as UTF-8 text first, otherwise
+  // names with special characters (Linaリナ, メȺtømmicメ ...) come out garbled.
+  const isCsv = /\.csv$/i.test(file.name || "");
+  const workbook = isCsv
+    ? XLSX.read(new TextDecoder("utf-8").decode(bytes).replace(/^\uFEFF/, ""), { type: "string", raw: true })
+    : XLSX.read(bytes, { type: "array" });
   const sheet = workbook.Sheets[workbook.SheetNames[0]];
   const rows = XLSX.utils.sheet_to_json(sheet, { defval: 0 });
   if (rows.length === 0) return Response.json({ ok: false, error: "Excel file looks empty" }, { status: 400 });
@@ -29,15 +34,23 @@ export async function POST(req) {
   if (weekErr) return Response.json({ ok: false, error: weekErr.message }, { status: 500 });
 
   const records = rows
-    .map((row) => ({
-      week_id: week.id,
-      governor_id: String(pick(row, ["governor_id", "Governor ID", "ID"]) ?? "").trim(),
-      governor_name: String(pick(row, ["name", "Governor Name", "Name"]) ?? "").trim(),
-      started: Number(pick(row, ["started", "Started"]) ?? 0),
-      completed: Number(pick(row, ["completed", "Completed"]) ?? 0),
-      joined: Number(pick(row, ["joined", "Joined"]) ?? 0),
-      total: Number(pick(row, ["Total", "total"]) ?? 0),
-    }))
+    .map((row) => {
+      const completed = Number(pick(row, ["completed", "Completed"]) ?? 0) || 0;
+      const joined = Number(pick(row, ["joined", "Joined"]) ?? 0) || 0;
+      // Total = "Completed+Joined" column (rally_data.csv), or "Total", or completed + joined.
+      const rawTotal = pick(row, ["Completed+Joined", "Completed + Joined", "Total", "total"]);
+      const total = rawTotal === undefined || rawTotal === "" ? completed + joined : Number(rawTotal) || 0;
+      return {
+        week_id: week.id,
+        governor_id: String(pick(row, ["governor_id", "Governor ID", "ID"]) ?? "").trim(),
+        governor_name: String(pick(row, ["name", "Governor Name", "Name"]) ?? "").trim(),
+        // "Launched" in rally_data.csv = rallies started
+        started: Number(pick(row, ["started", "Started", "Launched"]) ?? 0) || 0,
+        completed,
+        joined,
+        total,
+      };
+    })
     .filter((r) => r.governor_id);
 
   const { error: insErr } = await admin.from("fort_stats").insert(records);
